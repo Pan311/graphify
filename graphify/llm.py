@@ -502,16 +502,41 @@ def estimate_cost(backend: str, input_tokens: int, output_tokens: int) -> float:
     return (input_tokens * p["input"] + output_tokens * p["output"]) / 1_000_000
 
 
-def detect_backend() -> str | None:
-    """Return the name of whichever backend has an API key set, or None.
+def _ollama_reachable(base_url: str = "http://localhost:11434") -> bool:
+    """Best-effort probe of a local Ollama daemon. Returns within ~500 ms.
 
-    Priority: kimi → ollama (if OLLAMA_BASE_URL set) → claude.
-    Ollama is opt-in via env var — never auto-probed.
+    `/api/tags` is Ollama's "list models" endpoint — cheap, always available
+    when the daemon is up, and doesn't require a model to be pulled.
     """
-    if os.environ.get("MOONSHOT_API_KEY"):
-        return "kimi"
+    import urllib.error
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags")
+        with urllib.request.urlopen(req, timeout=0.5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, TimeoutError, Exception):
+        return False
+
+
+def detect_backend() -> str | None:
+    """Return whichever backend is available, local-first.
+
+    Priority:
+      1. Explicit OLLAMA_BASE_URL (user-configured)
+      2. Auto-probed local Ollama at http://localhost:11434
+      3. MOONSHOT_API_KEY  (Kimi — cheapest API)
+      4. ANTHROPIC_API_KEY (Claude)
+
+    Returns None when nothing is reachable; callers print a setup hint.
+    """
     if os.environ.get("OLLAMA_BASE_URL"):
         return "ollama"
+    if _ollama_reachable():
+        # Pin the URL so downstream code (BACKENDS, openai client) sees it.
+        os.environ.setdefault("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        return "ollama"
+    if os.environ.get("MOONSHOT_API_KEY"):
+        return "kimi"
     if os.environ.get("ANTHROPIC_API_KEY"):
         return "claude"
     return None

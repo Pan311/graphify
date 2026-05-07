@@ -346,6 +346,7 @@ def serve(graph_path: str = "graphify-out/graph.json") -> None:
                     "required": ["source", "target"],
                 },
             ),
+            *_code_intel_tools,
         ]
 
     def _tool_query_graph(arguments: dict) -> str:
@@ -462,6 +463,21 @@ def serve(graph_path: str = "graphify-out/graph.json") -> None:
         "graph_stats": _tool_graph_stats,
         "shortest_path": _tool_shortest_path,
     }
+
+    # code-intel: register impact/context/find_symbol if a graph.db exists.
+    # Additive — silently skipped when the SQLite db hasn't been built.
+    _code_intel_tools: list = []
+    _code_intel_db = Path(graph_path).with_name("graph.db")
+    if _code_intel_db.exists():
+        try:
+            from graphify.code_intel.mcp_tools import (
+                make_handlers as _ci_make_handlers,
+                tool_definitions as _ci_tool_definitions,
+            )
+            _handlers.update(_ci_make_handlers(_code_intel_db))
+            _code_intel_tools = _ci_tool_definitions(types)
+        except Exception as _exc:  # pragma: no cover - defensive
+            print(f"[graphify] code-intel registration skipped: {_exc}", file=sys.stderr)
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:

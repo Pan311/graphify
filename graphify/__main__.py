@@ -1152,6 +1152,11 @@ def main() -> None:
         default_platform = "windows" if platform.system() == "Windows" else "claude"
         chosen_platform = default_platform
         args = sys.argv[2:]
+        # Known platform names that may be passed positionally (e.g.
+        # `graphify install codex`). Without this, positional args fall
+        # through and the OS default ("windows" / "claude") is used, which
+        # silently routes Codex/Cursor/etc. to the wrong skill location.
+        _known_platforms = set(_PLATFORM_CONFIG.keys()) | {"gemini", "cursor"}
         i = 0
         while i < len(args):
             if args[i].startswith("--platform="):
@@ -1160,6 +1165,9 @@ def main() -> None:
             elif args[i] == "--platform" and i + 1 < len(args):
                 chosen_platform = args[i + 1]
                 i += 2
+            elif args[i] in _known_platforms:
+                chosen_platform = args[i]
+                i += 1
             else:
                 i += 1
         install(platform=chosen_platform)
@@ -2044,8 +2052,15 @@ def main() -> None:
             backend = _detect_backend()
             if backend is None:
                 print(
-                    "error: no LLM API key found. Set MOONSHOT_API_KEY (kimi) "
-                    "or ANTHROPIC_API_KEY (claude), or pass --backend.",
+                    "error: no extraction backend available.\n"
+                    "Set up one of (local-first preferred):\n"
+                    "  - Ollama (free, local): install from https://ollama.com,\n"
+                    "      run `ollama pull qwen2.5-coder:7b`, then re-run.\n"
+                    "  - Kimi:   set MOONSHOT_API_KEY\n"
+                    "  - Claude: set ANTHROPIC_API_KEY\n"
+                    "Or pass --backend explicitly.\n"
+                    "Inside Claude Code / Codex / Cursor, type `/graphify .` instead — "
+                    "it uses the IDE's own model and needs no extra setup.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
@@ -2056,13 +2071,21 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+        # Ollama is keyless — only enforce env-key for backends that need one.
         env_key = _BACKENDS[backend]["env_key"]
-        if not os.environ.get(env_key):
+        if backend != "ollama" and not os.environ.get(env_key):
             print(
                 f"error: backend '{backend}' requires {env_key} to be set.",
                 file=sys.stderr,
             )
             sys.exit(1)
+
+        _backend_label = {
+            "ollama": "ollama (local)",
+            "kimi":   "kimi (api.moonshot.ai)",
+            "claude": "claude (api.anthropic.com)",
+        }.get(backend, backend)
+        print(f"[graphify extract] using backend: {_backend_label}")
 
         # Resolve output dir. The user-facing contract is "<out>/graphify-out/"
         # so a fresh checkout writes graphify-out/ at the project root, matching

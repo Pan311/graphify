@@ -66,7 +66,7 @@ graphify = "graphify.__main__:main"
 package = true
 
 [tool.setuptools]
-packages = ["graphify"]
+packages = ["graphify", "graphify.code_intel"]
 include-package-data = false
 
 [tool.setuptools.package-data]
