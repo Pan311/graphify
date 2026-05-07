@@ -3,6 +3,7 @@
 # Phase 2 / `python -m graphify.code_intel cpp-index` will work.
 #
 # Tries: winget -> direct GitHub release download.
+# Discovers clangd dynamically after install -- no hardcoded install paths.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\setup-clangd.ps1
@@ -19,37 +20,91 @@ function Ok($msg)   { Write-Host "    [OK]   $msg" -ForegroundColor Green }
 function Warn($msg) { Write-Host "    [WARN] $msg" -ForegroundColor Yellow }
 function Fail($msg) { Write-Host "    [FAIL] $msg" -ForegroundColor Red }
 
+# ----------------------------------------------------------------------------
+# Dynamic PATH refresh: read User + Machine PATH from the registry, merge,
+# overwrite the current session's $env:PATH. Lets us see PATH changes a
+# winget install made *during* this script run, without restarting the shell.
+# ----------------------------------------------------------------------------
+function Update-PathFromRegistry {
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $user    = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($src in @($machine, $user)) {
+        if (-not $src) { continue }
+        foreach ($p in ($src -split ';')) {
+            if ($p -and ($parts -notcontains $p)) { [void]$parts.Add($p) }
+        }
+    }
+    $env:PATH = $parts -join ';'
+}
+
+# ----------------------------------------------------------------------------
+# Find clangd anywhere we can: refreshed PATH first, then registry-tracked
+# install dirs (winget LLVM, MSI LLVM uninstall entries).
+# ----------------------------------------------------------------------------
+function Find-Clangd {
+    Update-PathFromRegistry
+    $cmd = Get-Command clangd -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    # Probe Windows registry for any LLVM install -- works for LLVM MSI installs
+    # and winget (which uses MSI under the hood for LLVM.LLVM).
+    $regPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    foreach ($rp in $regPaths) {
+        if (-not (Test-Path $rp)) { continue }
+        Get-ChildItem $rp -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                $name = $props.DisplayName
+                if ($name -and $name -like '*LLVM*') {
+                    $loc = $props.InstallLocation
+                    if ($loc) {
+                        $candidate = Join-Path $loc 'bin\clangd.exe'
+                        if (Test-Path -LiteralPath $candidate) { return $candidate }
+                    }
+                }
+            } catch { }
+        }
+    }
+    return $null
+}
+
+# ----------------------------------------------------------------------------
+# Persist a discovered clangd dir into User PATH (idempotent), and into the
+# current session.
+# ----------------------------------------------------------------------------
+function Add-DirToUserPath {
+    param([string]$dir)
+    if (-not $dir) { return }
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $userPath -or ($userPath -split ';' -notcontains $dir)) {
+        $newUser = if ($userPath) { "$userPath;$dir" } else { $dir }
+        [Environment]::SetEnvironmentVariable('Path', $newUser, 'User')
+        Ok "Added $dir to persistent User PATH"
+    }
+    if (($env:PATH -split ';') -notcontains $dir) {
+        $env:PATH = "$env:PATH;$dir"
+        Ok "Added $dir to current-session PATH"
+    }
+}
+
 Write-Host ''
 Write-Host 'clangd setup (Phase 2 prerequisite)' -ForegroundColor Magenta
 
 # ---------- 1. Already installed? --------------------------------------------
 Step 'Checking for existing clangd'
-$existing = Get-Command clangd -ErrorAction SilentlyContinue
-if ($existing) {
-    Ok "clangd already on PATH: $($existing.Source)"
-    & clangd --version | Select-Object -First 1
+$found = Find-Clangd
+if ($found) {
+    $bin = Split-Path -Parent $found
+    Add-DirToUserPath -dir $bin
+    Ok "clangd available: $found"
+    & $found --version | Select-Object -First 1
     exit 0
-}
-
-# Common install dirs (clangd not on PATH but already installed)
-$candidates = @(
-    'C:\Program Files\LLVM\bin\clangd.exe',
-    'C:\LLVM\bin\clangd.exe',
-    "$env:LOCALAPPDATA\Programs\LLVM\bin\clangd.exe"
-)
-foreach ($c in $candidates) {
-    if (Test-Path $c) {
-        $bin = Split-Path -Parent $c
-        Warn "Found clangd at $c but its dir is not on PATH."
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if ($userPath -split ';' -notcontains $bin) {
-            [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
-            $env:PATH = "$env:PATH;$bin"
-            Ok "Added $bin to User PATH (and current session)"
-        }
-        & "$c" --version | Select-Object -First 1
-        exit 0
-    }
 }
 
 # ---------- 2. Try winget ----------------------------------------------------
@@ -58,29 +113,20 @@ if (Get-Command winget -ErrorAction SilentlyContinue) {
     & winget install --silent --exact --id LLVM.LLVM --accept-source-agreements --accept-package-agreements
     if ($LASTEXITCODE -eq 0) {
         Ok 'winget install completed'
-        # winget normally adds to PATH but the current session won't see it
-        $bin = 'C:\Program Files\LLVM\bin'
-        if (Test-Path "$bin\clangd.exe") {
-            if (($env:PATH -split ';') -notcontains $bin) {
-                $env:PATH = "$env:PATH;$bin"
-                Ok "Added $bin to current-session PATH"
-            }
-            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-            if (-not $userPath -or ($userPath -split ';' -notcontains $bin)) {
-                $newUser = if ($userPath) { "$userPath;$bin" } else { $bin }
-                [Environment]::SetEnvironmentVariable('Path', $newUser, 'User')
-                Ok 'Added to persistent User PATH'
-            }
-            & "$bin\clangd.exe" --version | Select-Object -First 1
+        $found = Find-Clangd
+        if ($found) {
+            Add-DirToUserPath -dir (Split-Path -Parent $found)
+            & $found --version | Select-Object -First 1
             Write-Host ''
             Write-Host 'Done. Open a fresh terminal so PATH propagates everywhere.' -ForegroundColor Green
             exit 0
         }
+        Warn 'winget reported success but clangd was not located afterwards. Falling through to direct download.'
     } else {
-        Warn "winget exit code $LASTEXITCODE — falling through to direct download."
+        Warn "winget exit code $LASTEXITCODE -- falling through to direct download."
     }
 } else {
-    Warn 'winget not available — falling through to direct download.'
+    Warn 'winget not available -- falling through to direct download.'
 }
 
 # ---------- 3. Direct download from GitHub releases --------------------------
@@ -105,25 +151,20 @@ if ($proc.ExitCode -ne 0) {
 }
 Ok 'LLVM installer finished'
 
-# Sometimes the silent installer doesn't add PATH; do it ourselves.
-$bin = 'C:\Program Files\LLVM\bin'
-if (-not (Test-Path "$bin\clangd.exe")) {
-    Fail "clangd not found at $bin\clangd.exe after install."
+# Re-discover dynamically (no hardcoded install dir).
+$found = Find-Clangd
+if (-not $found) {
+    Fail 'clangd was installed but could not be located via PATH or registry.'
+    Fail 'Verify with `where.exe clangd` after restarting your terminal.'
     exit 1
 }
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (-not $userPath -or ($userPath -split ';' -notcontains $bin)) {
-    $newUser = if ($userPath) { "$userPath;$bin" } else { $bin }
-    [Environment]::SetEnvironmentVariable('Path', $newUser, 'User')
-    Ok "Added $bin to persistent User PATH"
-}
-$env:PATH = "$env:PATH;$bin"
+Add-DirToUserPath -dir (Split-Path -Parent $found)
 
 Write-Host ''
 Write-Host '==============================================' -ForegroundColor Green
 Write-Host '  clangd installed' -ForegroundColor Green
 Write-Host '==============================================' -ForegroundColor Green
-& "$bin\clangd.exe" --version | Select-Object -First 1
+& $found --version | Select-Object -First 1
 Write-Host ''
 Write-Host 'Open a fresh terminal so PATH propagates, then:' -ForegroundColor Cyan
 Write-Host '  python -m graphify.code_intel cpp-index <project>'
